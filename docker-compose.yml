@@ -6,8 +6,15 @@ services:
       - "8000:8000"
     volumes:
       - ./backend/data:/app/data
+      - ./credentials:/app/credentials:ro
     env_file:
       - ./backend/.env
+    environment:
+      - GOOGLE_APPLICATION_CREDENTIALS=${GOOGLE_APPLICATION_CREDENTIALS:-/app/credentials/gcp-service-account.json}
+      - VERTEX_PROJECT_ID=${VERTEX_PROJECT_ID:-}
+      - VERTEX_LOCATION=${VERTEX_LOCATION:-us-central1}
+      - VERTEX_MODEL_NAME=${VERTEX_MODEL_NAME:-gemini-1.5-pro}
+      - VERTEX_EMBEDDING_MODEL_NAME=${VERTEX_EMBEDDING_MODEL_NAME:-text-embedding-005}
     restart: unless-stopped
     networks:
       - app-network

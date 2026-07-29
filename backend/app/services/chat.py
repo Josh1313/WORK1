@@ -1,7 +1,8 @@
 import os
+import logging
 from typing import Optional
 import pandas as pd
-from langchain_openai import AzureChatOpenAI
+from langchain_google_vertexai import ChatVertexAI
 from langchain_experimental.agents import create_pandas_dataframe_agent
 from langchain.agents.agent_types import AgentType
 from dotenv import load_dotenv
@@ -17,11 +18,10 @@ class ChatService:
     """Handle chat/LLM operations"""
     
     def __init__(self):
-        self.model = AzureChatOpenAI(
-            model=settings.azure_openai_deployment,
-            api_version=settings.azure_openai_api_version,
-            azure_endpoint=settings.azure_openai_endpoint,
-            openai_api_key=settings.azure_openai_api_key,
+        self.model = ChatVertexAI(
+            model=settings.vertex_model_name,
+            project=settings.vertex_project_id or None,
+            location=settings.vertex_location,
             temperature=0.1
         )
         

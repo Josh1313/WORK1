@@ -151,7 +151,6 @@ async def get_clustering_status(task_id: str):
 async def clustering_websocket(websocket: WebSocket, task_id: str):
     """WebSocket for real-time clustering updates"""
     await websocket.accept()
-    clustering_service = ClusteringService()
     
     try:
         while True:

@@ -6,8 +6,9 @@ import asyncio
 import logging
 from typing import Optional, Dict, Any
 from datetime import datetime
-import tiktoken
-from openai import AsyncAzureOpenAI #AsyncOpenAI
+import vertexai
+from vertexai.generative_models import GenerativeModel, GenerationConfig
+from vertexai.language_models import TextEmbeddingModel
 from sklearn.cluster import KMeans
 from sklearn.preprocessing import normalize
 from sklearn.metrics import silhouette_score
@@ -23,23 +24,18 @@ class ClusteringService:
     def __init__(self):
         self.storage = StorageService()
         self.tasks: Dict[str, Dict[str, Any]] = {}
-        self.encoding = tiktoken.encoding_for_model("text-embedding-3-large")
-        self.MAX_TOKENS = 8000
-        
-        
-        # Initialize Azure OpenAI client for both chat and embeddings
-        self.client = AsyncAzureOpenAI(
-            api_key=settings.azure_openai_api_key,
-            api_version=settings.azure_openai_api_version,
-            azure_endpoint=settings.azure_openai_endpoint
+        self.MAX_TOKENS = settings.vertex_embedding_max_tokens
+
+        # Initialize Google Vertex AI models for both chat and embeddings.
+        # Function signatures and return shapes below stay compatible with the
+        # previous Azure OpenAI implementation.
+        vertexai.init(
+            project=settings.vertex_project_id or None,
+            location=settings.vertex_location
         )
-        
-        
-        # Separate client for embeddings if using different API version
-        self.embedding_client = AsyncAzureOpenAI(
-            api_key=settings.azure_openai_api_key,
-            api_version=settings.azure_openai_embedding_api_version,
-            azure_endpoint=settings.azure_openai_endpoint
+        self.client = GenerativeModel(settings.vertex_model_name)
+        self.embedding_client = TextEmbeddingModel.from_pretrained(
+            settings.vertex_embedding_model_name
         )
         
     
@@ -98,8 +94,13 @@ class ClusteringService:
         return text
     
     def count_tokens(self, texts):
-        """Count tokens in texts"""
-        return sum(len(self.encoding.encode(t)) for t in texts)
+        """Estimate tokens in texts for Vertex AI embedding batching.
+
+        Vertex embedding tokenization differs from OpenAI/tiktoken. This
+        conservative approximation keeps the existing batching logic intact
+        without depending on OpenAI model names.
+        """
+        return sum(max(1, len(str(t)) // 4) for t in texts)
     
     async def calculate_optimal_batch_size(self, texts):
         """Calculate optimal batch size based on token analysis"""
@@ -107,8 +108,9 @@ class ClusteringService:
         sample_size = min(100, len(texts))
         sample_texts = texts[:sample_size]
         
-        # Calculate average tokens per text
-        total_tokens = sum(len(self.encoding.encode(text)) for text in sample_texts)
+        # Calculate average estimated tokens per text using the Vertex-compatible
+        # approximation from count_tokens().
+        total_tokens = self.count_tokens(sample_texts)
         avg_tokens_per_text = total_tokens / len(sample_texts)
         
         # Calculate safe batch size (leave 10% buffer)
@@ -138,12 +140,13 @@ class ClusteringService:
                 if attempt > 0:
                     await asyncio.sleep(0.5)
                 
-                # Use Azure OpenAI embeddings
-                response = await self.client.embeddings.create(
-                    model=settings.azure_openai_embedding_deployment,
-                    input=texts
+                # Use Vertex AI embeddings and keep the old return shape:
+                # List[List[float]].
+                response = await asyncio.to_thread(
+                    self.embedding_client.get_embeddings,
+                    texts
                 )
-                return [embedding.embedding for embedding in response.data]
+                return [embedding.values for embedding in response]
             except Exception as e:
                 if attempt < retries and len(texts) > 1:
                     try:
@@ -190,19 +193,18 @@ class ClusteringService:
             "Where possible, include in your explanation references to the incident IDs to indicate the source of your insights."
         )
 
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]
-        
-        # Use Azure OpenAI chat completions
-        response = await self.client.chat.completions.create(
-            model=settings.azure_openai_deployment,
-            messages=messages,
-            temperature=0.3
+        # Use Vertex AI Gemini and keep the old return shape as a plain string.
+        prompt = (
+            f"System instructions:\n{system_prompt}\n\n"
+            f"User request:\n{user_prompt}"
         )
-        
-        return response.choices[0].message.content
+        response = await asyncio.to_thread(
+            self.client.generate_content,
+            prompt,
+            generation_config=GenerationConfig(temperature=0.3)
+        )
+
+        return response.text
     
     async def process_clustering(self, task_id: str, dataset_id: str, df: pd.DataFrame,
                                description_column: str, number_column: Optional[str],

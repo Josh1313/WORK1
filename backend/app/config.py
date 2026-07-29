@@ -1,6 +1,6 @@
 import os
 import json
-from typing import List
+from typing import List, Optional
 from pydantic_settings import BaseSettings
 from pathlib import Path
 
@@ -16,15 +16,13 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:///./data/app.db"
     data_dir: Path = Path("./data")
 
-    # Azure OpenAI (Add these new fields)
-    azure_openai_api_key: str
-    azure_openai_endpoint: str
-    azure_openai_deployment: str = "gpt-4.1-mini"
-    azure_openai_api_version: str = "2025-01-01-preview" 
-    
-    # Azure OpenAI - Embeddings Model
-    azure_openai_embedding_deployment: str = "text-embedding-3-large"
-    azure_openai_embedding_api_version: str = "2023-05-15"
+    # Google Cloud Vertex AI
+    vertex_project_id: str = ""
+    vertex_location: str = "us-central1"
+    vertex_model_name: str = "gemini-1.5-pro"
+    vertex_embedding_model_name: str = "text-embedding-005"
+    vertex_embedding_max_tokens: int = 8000
+    google_application_credentials: Optional[str] = None
 
     # Security
     secret_key: str = "Josue"

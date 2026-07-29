@@ -210,3 +210,6 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+# Local GCP credentials - never commit service account keys
+credentials/*.json
+gcp-service-account.json
