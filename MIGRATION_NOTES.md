@@ -1,141 +1,213 @@
-# Azure OpenAI to Google Vertex AI Migration Notes
+# Migration Notes: Vertex AI, PandasAI, And Local Dataframe Analysis
 
-## 1. Repository map
+This file records the current migration state. The app has moved away from Azure/OpenAI and the old LangChain dataframe agent. Chat analysis now uses a local dataframe analyst architecture backed by PandasAI, read-only pandasql, and controlled pandas tools.
 
-The project is split into a FastAPI backend, a Streamlit frontend, and Docker Compose orchestration:
+## 1. Current Repository Map
 
-- `backend/app/main.py` starts the FastAPI API and registers route modules.
-- `backend/app/api/routes/chat.py` exposes dataframe chat endpoints.
-- `backend/app/api/routes/files.py` exposes file upload, preview, download, delete, and clustering endpoints.
-- `backend/app/services/chat.py` owns LangChain dataframe-agent chat behavior.
-- `backend/app/services/clustering.py` owns embedding generation, KMeans clustering, and LLM-generated cluster summaries.
-- `backend/app/services/storage.py` stores datasets as Parquet and metadata/chat history in SQLite.
-- `frontend/` is a Streamlit UI that talks to the backend API.
-- `docker-compose.yml` runs backend and frontend containers.
+The project is split into a FastAPI backend, a Streamlit frontend, and Docker Compose orchestration.
 
-## 2. Backend Python file inventory
+- `backend/app/main.py`: starts FastAPI and registers routes.
+- `backend/app/api/routes/chat.py`: exposes dataframe chat endpoints.
+- `backend/app/api/routes/files.py`: exposes upload, preview, download, save, delete, and clustering endpoints.
+- `backend/app/services/chat.py`: routes chat requests to safe pandas tools, pandasql, or PandasAI.
+- `backend/app/services/pandasai_analyst.py`: local PandasAI Agent service, read-only pandasql helper, chart capture, and numeric normalization.
+- `backend/app/services/dataframe_analysis.py`: deterministic pandas tools for previews, grouping, charts, and dataset-changing actions.
+- `backend/app/services/clustering.py`: Vertex embeddings, KMeans clustering, and Gemini-generated cluster summaries.
+- `backend/app/services/storage.py`: Parquet datasets, SQLite metadata, chat history, pending operation state, and temporary dataset cleanup.
+- `frontend/app_pages/chat.py`: Streamlit chat UI, table/chart artifact rendering, and derived dataset actions.
+- `docker-compose.yml`: runs backend and frontend containers.
 
-| File | Purpose | Important libraries |
-| --- | --- | --- |
-| `backend/app/config.py` | Pydantic settings and data directory setup | `pydantic_settings`, `pathlib` |
-| `backend/app/main.py` | FastAPI application factory/startup | `fastapi`, `uvicorn` |
-| `backend/app/api/routes/chat.py` | Chat query/history API | `fastapi`, backend schemas/services |
-| `backend/app/api/routes/files.py` | File upload/preview/download/clustering API | `fastapi`, `pandas`, `chardet` |
-| `backend/app/api/routes/health.py` | Health/root endpoints | `fastapi` |
-| `backend/app/services/chat.py` | LangChain dataframe agent | `langchain_google_vertexai`, `langchain_experimental`, `pandas` |
-| `backend/app/services/clustering.py` | Embeddings, clustering, summaries | `vertexai`, `pandas`, `numpy`, `sklearn` |
-| `backend/app/services/storage.py` | SQLite/Parquet persistence | `aiosqlite`, `pandas`, `pyarrow` |
-| `backend/app/schema/chat.py` | Chat Pydantic models | `pydantic` |
-| `backend/app/schema/file.py` | File/clustering Pydantic models | `pydantic` |
+## 2. Chat Architecture
 
-## 3. Azure/OpenAI usage before migration
+Public API shape is preserved:
 
-Legacy Azure/OpenAI integration appeared in:
+- `POST /api/chat/query`
+- `GET /api/chat/history/{dataset_id}`
+- `DELETE /api/chat/history/{dataset_id}`
 
-1. `backend/app/config.py`
-   - `azure_openai_api_key`
-   - `azure_openai_endpoint`
-   - `azure_openai_deployment`
-   - `azure_openai_api_version`
-   - `azure_openai_embedding_deployment`
-   - `azure_openai_embedding_api_version`
+`ChatService.process_query()` and `ChatService.process_query_workspace()` still exist. Their internals now coordinate three paths:
 
-2. `backend/app/services/chat.py`
-   - `from langchain_openai import AzureChatOpenAI`
-   - `AzureChatOpenAI(...)`
+1. Controlled dataframe tools for safe deterministic operations.
+2. Read-only `pandasql` for explicit SQL-style questions.
+3. PandasAI Agent for open-ended analysis.
 
-3. `backend/app/services/clustering.py`
-   - `from openai import AsyncAzureOpenAI`
-   - `self.client.chat.completions.create(...)`
-   - `self.client.embeddings.create(...)`
-   - `tiktoken.encoding_for_model("text-embedding-3-large")`
+Routing order:
 
-4. `backend/requirements1.txt`
-   - `azure-core`
-   - `azure-identity`
-   - `langchain-openai`
-   - `openai`
-   - `tiktoken`
+1. Dataset-changing requests or deterministic requests such as previews, charts, group counts, split columns, flags, and datetime differences use `DataFrameAnalysisService`.
+2. Explicit SQL starting with `SELECT`, `WITH`, or `run sql:` uses `pandasql`.
+3. Open-ended analysis uses `PandasAIAnalystService`.
+4. If PandasAI fails or times out, the backend returns a deterministic dataframe profile instead of a 500.
 
-## 4. Vertex AI replacement map
+## 3. PandasAI Local Analyst
 
-| Old Azure/OpenAI concept | New Vertex/GCP concept |
-| --- | --- |
-| `azure_openai_api_key` | Application Default Credentials or mounted service account JSON |
-| `azure_openai_endpoint` | Vertex SDK project/location initialization |
-| `azure_openai_deployment` | `VERTEX_MODEL_NAME` / `settings.vertex_model_name` |
-| `azure_openai_embedding_deployment` | `VERTEX_EMBEDDING_MODEL_NAME` / `settings.vertex_embedding_model_name` |
-| `AzureChatOpenAI` | `ChatVertexAI` from `langchain-google-vertexai` |
-| `AsyncAzureOpenAI.chat.completions.create` | `GenerativeModel.generate_content` |
-| `AsyncAzureOpenAI.embeddings.create` | `TextEmbeddingModel.get_embeddings` |
-| OpenAI `tiktoken` batch counting | Conservative Vertex-compatible character/token approximation |
+`PandasAIAnalystService` is the primary analyst brain for open-ended chat questions.
 
-## 5. Preserved function/class signatures and return shapes
+Main behavior:
 
-The migration keeps the existing public names and signatures used by the backend:
+- Configures PandasAI with `pandasai-litellm`.
+- Uses Vertex/Gemini through LiteLLM, normally as `vertex_ai/${VERTEX_MODEL_NAME}`.
+- Executes dataframe code locally inside the backend container.
+- Keeps an in-memory per-dataset Agent cache for follow-up continuity.
+- Includes recent SQLite chat history in prompts for persistent context after reloads.
+- Drops vector columns such as `embedding`, `embeddings`, `vector`, and `vectors` before analysis.
+- Forces Matplotlib to use the non-GUI `Agg` backend.
+- Captures PandasAI chart responses as PNG base64 artifacts for Streamlit rendering.
 
-- `ChatService`
-- `ChatService.process_query(self, df, query, context=None) -> str`
-- `ClusteringService`
-- `ClusteringService.embed_batch(self, texts, model="text-embedding-3-small", retries=2)` returns `List[List[float]]`
-- `ClusteringService.categorize_and_explain_cluster(self, records)` returns `str`
-- `ClusteringService.process_clustering(...)`
-- Existing FastAPI route paths and request/response schemas
+Gemini remote code execution is not used in this version.
 
-## 6. Runtime configuration
+## 4. Numeric And Financial Data Handling
 
-Backend `.env` should use these GCP variables:
+Before PandasAI or pandasql runs, `PandasAIAnalystService.prepare_dataframe()` normalizes dataframe columns:
+
+- Converts column names to strings.
+- Drops vector-like columns.
+- Detects reliable numeric text columns.
+- Parses values such as `1,000.50`, `1.234,56`, `USD 1,000.50`, `EUR 4.000,00`, `(250.25)`, and percentages.
+- Avoids converting identifier-like columns such as ticket numbers, incident numbers, postal codes, serials, and CMDB/CI codes.
+- Builds numeric metadata for prompts and response metrics.
+
+The PandasAI prompt includes strict rules:
+
+- Use backend-normalized numeric dtypes and numeric schema.
+- Do not reinterpret commas, decimals, or currency symbols manually.
+- Treat financial values as base currency units unless the column name explicitly says thousands or millions.
+- Preserve decimal precision.
+- Treat negative financial values as losses, credits, refunds, or reversals.
+- For plain profit, revenue, or sales questions, use positive values only and mention excluded negative rows.
+- For net, overall, refund, return, loss, or including-negative questions, include signed negative values.
+- Counts must count rows, not sum identifier-like numeric fields.
+
+## 5. Controlled Dataframe Tools
+
+`DataFrameAnalysisService` remains the guardrail layer for operations that need exact behavior or can create a modified dataset.
+
+Examples:
+
+- Dataset profile
+- Preview rows
+- Value counts
+- Group-by counts
+- Group-by aggregations
+- Filtering
+- Numeric summaries
+- Percentage metrics
+- Date/time difference columns
+- Binary flag columns
+- Split columns
+- Cluster summaries
+- Simple deterministic chart data
+
+If the operation modifies the dataframe, the original dataset is not changed. The backend saves a temporary derived dataset instead.
+
+## 6. Temporary Derived Datasets
+
+Temporary derived datasets support chat-created fields and transformations without mutating the original upload.
+
+Storage metadata includes:
+
+- `parent_dataset_id`
+- `is_temporary`
+- `operation_summary`
+
+Temporary dataset IDs are prefixed with `tmp_`.
+
+Frontend actions:
+
+- Use in chat
+- Download CSV
+- Save dataset
+- Discard
+
+Backend support:
+
+- `POST /api/files/{dataset_id}/save` promotes a temporary dataset to permanent.
+- `GET /api/files/{dataset_id}/download` downloads original or derived datasets as CSV.
+- `DELETE /api/files/{dataset_id}` deletes temporary or permanent datasets.
+- Temporary datasets older than the cleanup TTL are removed during storage initialization.
+
+## 7. Database And Storage
+
+The app uses SQLite through `aiosqlite` and Parquet files through pandas/pyarrow.
+
+Tables:
+
+- `datasets`: dataset metadata, file paths, temporary/permanent flags, parent lineage, operation summary.
+- `chat_history`: persisted user and assistant messages per dataset.
+- `chat_workspace_state`: pending chat operations, for example when the assistant asks the user to confirm a proposed dataset modification.
+
+The app does not use SQLAlchemy or an ORM.
+
+## 8. Clustering
+
+Clustering still uses Google Vertex AI and local scikit-learn:
+
+- `TextEmbeddingModel` creates embeddings with `VERTEX_EMBEDDING_MODEL_NAME`.
+- Embedding requests are batched and chunked to respect token/context limits.
+- KMeans and silhouette score choose clusters.
+- Gemini generates cluster titles, explanations, detailed analysis, and top issues.
+- The final clustered dataset is saved through `StorageService`.
+- Embedding/vector columns are dropped before chat analysis.
+
+## 9. Dependency State
+
+Backend direct dependencies are intentionally focused on:
+
+- FastAPI and Uvicorn
+- Pydantic settings
+- aiosqlite
+- pandas, numpy, pyarrow, openpyxl, chardet
+- google-cloud-aiplatform
+- scikit-learn and tqdm
+- pandasai and pandasai-litellm
+- pandasql
+
+Frontend direct dependencies are intentionally focused on:
+
+- Streamlit
+- streamlit-option-menu
+- requests
+- pandas
+- matplotlib
+- python-dotenv
+
+Removed or no longer used in chat:
+
+- LangChain dataframe agent
+- Gemini remote code execution
+- Azure OpenAI dependencies
+- SQLAlchemy ORM pattern
+
+## 10. Runtime Configuration
+
+Backend `.env` should include:
 
 ```env
 VERTEX_PROJECT_ID=your-gcp-project-id
 VERTEX_LOCATION=us-central1
 VERTEX_MODEL_NAME=gemini-1.5-pro
-VERTEX_EMBEDDING_MODEL_NAME=text-embedding-005
+VERTEX_EMBEDDING_MODEL_NAME=text-embedding-004
 VERTEX_EMBEDDING_MAX_TOKENS=8000
+PANDASAI_LITELLM_MODEL=vertex_ai/gemini-1.5-pro
+PANDASAI_TIMEOUT_SECONDS=90
 GOOGLE_APPLICATION_CREDENTIALS=/app/credentials/gcp-service-account.json
 ```
 
-The code also supports VM-attached service-account Application Default Credentials. In that mode, `GOOGLE_APPLICATION_CREDENTIALS` can be omitted if the runtime environment already has ADC.
+`PANDASAI_LITELLM_MODEL` is optional. If omitted, the backend uses `vertex_ai/${VERTEX_MODEL_NAME}`.
 
-## 7. Frontend to backend to LLM flow
+## 11. Validation Checklist
 
-1. Streamlit frontend sends chat/file requests through `frontend/api_client.py`.
-2. FastAPI route receives the request.
-3. `StorageService` loads or saves dataframe data.
-4. Chat requests call `ChatService.process_query(...)`, which creates a pandas dataframe agent backed by Vertex AI Gemini through LangChain.
-5. Clustering requests call `ClusteringService.process_clustering(...)`, which:
-   - cleans descriptions,
-   - batches descriptions,
-   - generates Vertex embeddings,
-   - clusters with KMeans,
-   - asks Gemini for cluster title/explanation text,
-   - saves the final clustered dataframe.
-
-## 8. GCP deployment checklist
-
-- [ ] Create or select a GCP project.
-- [ ] Enable Vertex AI API.
-- [ ] Create a service account for this application.
-- [ ] Grant the service account Vertex AI User permissions.
-- [ ] Create a GCP VM or use an existing one.
-- [ ] Install Docker and Docker Compose on the VM.
-- [ ] Clone or copy this repository to the VM.
-- [ ] Choose authentication mode:
-  - [ ] Preferred on GCP: attach the service account to the VM and use ADC.
-  - [ ] Alternative: place service-account JSON in `credentials/gcp-service-account.json`.
-- [ ] Create `backend/.env` from `backend/.env.example`.
-- [ ] Set `VERTEX_PROJECT_ID`, `VERTEX_LOCATION`, `VERTEX_MODEL_NAME`, and `VERTEX_EMBEDDING_MODEL_NAME`.
-- [ ] Build containers with `docker compose build`.
-- [ ] Start containers with `docker compose up -d`.
-- [ ] Confirm backend health at `http://<vm-ip>:8000/api/health` or through your reverse proxy.
-- [ ] Confirm frontend at `http://<vm-ip>:8501` or through your reverse proxy.
-- [ ] Upload a small CSV.
-- [ ] Run a dataframe chat query.
-- [ ] Run clustering on a small dataset.
-- [ ] Review backend logs with `docker compose logs -f backend` if Vertex auth/model calls fail.
-
-## 9. Notes and limitations
-
-- Live Vertex calls require GCP credentials and enabled Vertex AI APIs.
-- Gemini responses are not byte-for-byte identical to Azure OpenAI responses, but method signatures and return shapes are preserved.
-- The LangChain dataframe agent still executes Python over the dataframe because the previous behavior used `allow_dangerous_code=True`.
+- [ ] `docker compose up -d --build` completes.
+- [ ] Backend health returns `200`.
+- [ ] Frontend opens at `http://127.0.0.1:8501`.
+- [ ] Upload or select a dataset.
+- [ ] Ask: `Tell me the basic information of this dataset.`
+- [ ] Ask: `Show me the first 10 rows.`
+- [ ] Ask: `Count incidents by priority.`
+- [ ] Ask: `Create a pie chart of incidents by cluster.`
+- [ ] Run: `SELECT priority, COUNT(*) as count FROM df GROUP BY priority`.
+- [ ] Confirm unsafe SQL such as `DROP TABLE df` is rejected.
+- [ ] Ask: `Split the cmdb_ci field into two columns.`
+- [ ] Confirm a temporary derived dataset is created.
+- [ ] Confirm original dataset is unchanged.
+- [ ] Confirm derived dataset can be used in chat, downloaded, saved, and discarded.
+- [ ] Confirm clustered dataset chat ignores `embedding` vector columns.

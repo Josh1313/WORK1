@@ -4,6 +4,7 @@ import re
 import random
 import asyncio
 import logging
+import warnings
 from typing import Optional, Dict, Any
 from datetime import datetime
 import vertexai
@@ -13,6 +14,7 @@ from sklearn.cluster import KMeans
 from sklearn.preprocessing import normalize
 from sklearn.metrics import silhouette_score
 from sklearn.utils import resample
+from sklearn.exceptions import ConvergenceWarning
 from tqdm import tqdm
 
 from app.config import settings
@@ -25,10 +27,18 @@ class ClusteringService:
         self.storage = StorageService()
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self.MAX_TOKENS = settings.vertex_embedding_max_tokens
+        self.MAX_BATCH_TEXTS = 250
+        self.MAX_BATCH_TOKENS = max(1, min(self.MAX_TOKENS, 20000))
+        self.MAX_TEXT_TOKENS = max(1, min(1800, int(self.MAX_BATCH_TOKENS * 0.9)))
+        self.DEFAULT_EMBEDDING_DIM = 768
+        self.client = None
+        self.embedding_client = None
 
-        # Initialize Google Vertex AI models for both chat and embeddings.
-        # Function signatures and return shapes below stay compatible with the
-        # previous Azure OpenAI implementation.
+    def _ensure_vertex_clients(self):
+        """Initialize Vertex clients only when clustering actually needs them."""
+        if self.client and self.embedding_client:
+            return
+
         vertexai.init(
             project=settings.vertex_project_id or None,
             location=settings.vertex_location
@@ -93,17 +103,113 @@ class ClusteringService:
         text = re.sub(r'\s+', ' ', text).strip()
         return text
     
+    def _estimate_token_count(self, text: str) -> int:
+        """Conservative local token estimate used before embedding requests."""
+        text = "" if text is None else str(text)
+        if not text.strip():
+            return 1
+
+        words = text.split()
+        char_estimate = len(text) // 4 + 1
+        word_estimate = int(len(words) * 1.3) + 1
+        return max(1, char_estimate, word_estimate)
+
     def count_tokens(self, texts):
-        """Estimate tokens in texts for Vertex AI embedding batching.
+        """Estimate tokens in text for Vertex AI embedding batching.
 
         Vertex embedding tokenization differs from OpenAI/tiktoken. This
-        conservative approximation keeps the existing batching logic intact
-        without depending on OpenAI model names.
+        conservative approximation keeps batching stable without adding a
+        remote token-count call for every row.
         """
-        return sum(max(1, len(str(t)) // 4) for t in texts)
+        if isinstance(texts, str):
+            return self._estimate_token_count(texts)
+
+        return sum(self._estimate_token_count(t) for t in texts)
+
+    def chunk_text_by_tokens(self, text: str, max_tokens: Optional[int] = None):
+        """Split one large field into safe embedding chunks."""
+        text = "" if text is None else str(text)
+        max_tokens = max_tokens or self.MAX_TEXT_TOKENS
+
+        if self.count_tokens(text) <= max_tokens:
+            return [text]
+
+        chunks = []
+        current_words = []
+        current_tokens = 0
+
+        for word in text.split():
+            word_tokens = self.count_tokens(word)
+            if current_words and current_tokens + word_tokens > max_tokens:
+                chunks.append(" ".join(current_words))
+                current_words = [word]
+                current_tokens = word_tokens
+            else:
+                current_words.append(word)
+                current_tokens += word_tokens
+
+        if current_words:
+            chunks.append(" ".join(current_words))
+
+        return chunks or [text[: max_tokens * 4]]
+
+    def prepare_embedding_batches(self, texts):
+        """Create embedding batches that respect text count and token limits."""
+        batches = []
+        current_batch = []
+        current_tokens = 0
+        chunk_count = 0
+
+        for row_index, text in enumerate(texts):
+            for chunk_index, chunk in enumerate(self.chunk_text_by_tokens(text)):
+                chunk_tokens = self.count_tokens(chunk)
+                item = {
+                    "row_index": row_index,
+                    "chunk_index": chunk_index,
+                    "text": chunk,
+                    "tokens": chunk_tokens
+                }
+
+                batch_is_full = len(current_batch) >= self.MAX_BATCH_TEXTS
+                token_limit_hit = current_batch and current_tokens + chunk_tokens > self.MAX_BATCH_TOKENS
+
+                if batch_is_full or token_limit_hit:
+                    batches.append(current_batch)
+                    current_batch = []
+                    current_tokens = 0
+
+                current_batch.append(item)
+                current_tokens += chunk_tokens
+                chunk_count += 1
+
+        if current_batch:
+            batches.append(current_batch)
+
+        logger.info(
+            "Prepared %s embedding chunks from %s rows into %s batches "
+            "(max_text_tokens=%s, max_batch_tokens=%s, max_batch_texts=%s)",
+            chunk_count,
+            len(texts),
+            len(batches),
+            self.MAX_TEXT_TOKENS,
+            self.MAX_BATCH_TOKENS,
+            self.MAX_BATCH_TEXTS
+        )
+        return batches
+
+    def _average_embeddings(self, embeddings):
+        """Average chunk vectors into one row vector."""
+        valid_embeddings = [emb for emb in embeddings if emb]
+        if not valid_embeddings:
+            return None
+
+        return np.asarray(valid_embeddings, dtype=float).mean(axis=0).tolist()
     
     async def calculate_optimal_batch_size(self, texts):
         """Calculate optimal batch size based on token analysis"""
+        if not texts:
+            return 1
+
         # Sample texts to estimate average tokens
         sample_size = min(100, len(texts))
         sample_texts = texts[:sample_size]
@@ -114,10 +220,10 @@ class ClusteringService:
         avg_tokens_per_text = total_tokens / len(sample_texts)
         
         # Calculate safe batch size (leave 10% buffer)
-        safe_batch_size = int((self.MAX_TOKENS * 0.9) / avg_tokens_per_text)
+        safe_batch_size = int((self.MAX_BATCH_TOKENS * 0.9) / avg_tokens_per_text)
         
         # Ensure reasonable bounds
-        batch_size = max(1, min(safe_batch_size, 50))  # Between 1-50 texts per batch
+        batch_size = max(1, min(safe_batch_size, self.MAX_BATCH_TEXTS))
         
         logger.info(f"Calculated optimal batch size: {batch_size} (avg tokens per text: {avg_tokens_per_text:.1f})")
         return batch_size
@@ -126,16 +232,29 @@ class ClusteringService:
         """Embed a batch of texts"""
         # filter empty
         texts = [t if t is not None else "" for t in texts]
-        # if too many tokens, split (this should rarely happen now)
-        if self.count_tokens(texts) > self.MAX_TOKENS and len(texts) > 1:
-            mid = len(texts) // 2
-            emb1 = await self.embed_batch(texts[:mid], model)
-            emb2 = await self.embed_batch(texts[mid:], model)
-            return emb1 + emb2
-        
+        if not texts:
+            return []
+
+        embedding_batches = self.prepare_embedding_batches(texts)
+        row_embeddings = [[] for _ in texts]
+
+        for batch in embedding_batches:
+            batch_texts = [item["text"] for item in batch]
+            batch_embeddings = await self._embed_batch_request(batch_texts, retries=retries)
+            for item, embedding in zip(batch, batch_embeddings):
+                row_embeddings[item["row_index"]].append(embedding)
+
+        averaged = [self._average_embeddings(embeddings) for embeddings in row_embeddings]
+        first_embedding = next((embedding for embedding in averaged if embedding), None)
+        fallback_dim = len(first_embedding) if first_embedding else self.DEFAULT_EMBEDDING_DIM
+        return [embedding or [0.0] * fallback_dim for embedding in averaged]
+
+    async def _embed_batch_request(self, texts, retries=2):
+        """Send one already-planned batch to Vertex embeddings."""
         # try embedding
         for attempt in range(retries + 1):
             try:
+                self._ensure_vertex_clients()
                 # Add small delay to respect rate limits
                 if attempt > 0:
                     await asyncio.sleep(0.5)
@@ -151,8 +270,8 @@ class ClusteringService:
                 if attempt < retries and len(texts) > 1:
                     try:
                         mid = len(texts) // 2
-                        emb1 = await self.embed_batch(texts[:mid], model, retries)
-                        emb2 = await self.embed_batch(texts[mid:], model, retries)
+                        emb1 = await self._embed_batch_request(texts[:mid], retries)
+                        emb2 = await self._embed_batch_request(texts[mid:], retries)
                         return emb1 + emb2
                     except Exception:
                         pass
@@ -194,6 +313,7 @@ class ClusteringService:
         )
 
         # Use Vertex AI Gemini and keep the old return shape as a plain string.
+        self._ensure_vertex_clients()
         prompt = (
             f"System instructions:\n{system_prompt}\n\n"
             f"User request:\n{user_prompt}"
@@ -223,6 +343,8 @@ class ClusteringService:
             # Drop empty descriptions
             mask = df_clean['clean_desc'].astype(str).str.strip() != ""
             df_clean = df_clean.loc[mask].reset_index(drop=True)
+            if df_clean.empty:
+                raise ValueError("No valid text found in the selected description column after cleaning.")
             
             # Step 2: Generate embeddings
             await self.update_task_status(task_id, "processing", 10, "Generating embeddings...")
@@ -259,28 +381,53 @@ class ClusteringService:
             await self.update_task_status(task_id, "processing", 65, "Performing clustering...")
             X = np.vstack(df_clean['embedding'].values)
             X_norm = normalize(X, norm='l2')
+            distinct_points = len(np.unique(X_norm, axis=0))
+            max_possible_clusters = max(1, min(len(X_norm), distinct_points))
             
             # Find optimal clusters using silhouette score
             if n_clusters == 0:  # Auto-detect
                 await self.update_task_status(task_id, "processing", 70, "Finding optimal clusters...")
                 sil_scores = []
                 sample_size = min(5000, len(X_norm))
-                
-                for k in range(2, min(11, len(X_norm))):
-                    km = KMeans(n_clusters=k, random_state=42, n_init=10)
-                    labels = km.fit_predict(X_norm)
-                    
-                    X_sample, labels_sample = resample(X_norm, labels, n_samples=sample_size, random_state=42)
-                    score = silhouette_score(X_sample, labels_sample)
-                    sil_scores.append((k, score))
-                
-                # Choose k with highest silhouette score
-                n_clusters = max(sil_scores, key=lambda x: x[1])[0]
+
+                if max_possible_clusters < 2:
+                    n_clusters = 1
+                else:
+                    for k in range(2, min(10, max_possible_clusters) + 1):
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", ConvergenceWarning)
+                            km = KMeans(n_clusters=k, random_state=42, n_init=10)
+                            labels = km.fit_predict(X_norm)
+
+                        if len(set(labels)) < 2:
+                            continue
+
+                        X_sample, labels_sample = resample(X_norm, labels, n_samples=sample_size, random_state=42)
+                        score = silhouette_score(X_sample, labels_sample)
+                        sil_scores.append((k, score))
+
+                    # Choose k with highest silhouette score, or fall back safely.
+                    n_clusters = max(sil_scores, key=lambda x: x[1])[0] if sil_scores else max_possible_clusters
                 logger.info(f"Auto-detected optimal clusters: {n_clusters}")
+            else:
+                requested_clusters = n_clusters
+                n_clusters = max(1, min(n_clusters, max_possible_clusters))
+                if n_clusters != requested_clusters:
+                    logger.info(
+                        "Adjusted requested clusters from %s to %s because only %s distinct embedding points exist",
+                        requested_clusters,
+                        n_clusters,
+                        max_possible_clusters
+                    )
             
             # Perform final clustering
-            kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-            labels = kmeans.fit_predict(X_norm)
+            if n_clusters == 1:
+                labels = np.zeros(len(X_norm), dtype=int)
+            else:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", ConvergenceWarning)
+                    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+                    labels = kmeans.fit_predict(X_norm)
             df_clean['cluster'] = labels
             
             ## Step 4: Save intermediate clustering data as parquet to preserve data types
@@ -351,7 +498,7 @@ class ClusteringService:
             #original_filename = await self.storage.get_dataset_filename(dataset_id)
             result_filename = f"clustered_{original_filename}"
             result_dataset_id = await self.storage.save_dataset(
-                df_clean, 
+                df_final, 
                 result_filename,
                 f"Clustered analysis of {original_filename} with {n_clusters} clusters"
             )

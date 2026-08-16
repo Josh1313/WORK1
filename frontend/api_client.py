@@ -52,6 +52,12 @@ class APIClient:
         response = self.session.delete(f"{self.base_url}/api/files/{dataset_id}")
         response.raise_for_status()
         return response.json()
+
+    def save_dataset(self, dataset_id: str) -> Dict:
+        """Promote a temporary dataset to permanent storage"""
+        response = self.session.post(f"{self.base_url}/api/files/{dataset_id}/save")
+        response.raise_for_status()
+        return response.json()
     
     def download_file(self, dataset_id: str) -> Dict:
         """Download a file"""

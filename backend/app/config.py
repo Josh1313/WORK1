@@ -20,8 +20,10 @@ class Settings(BaseSettings):
     vertex_project_id: str = ""
     vertex_location: str = "us-central1"
     vertex_model_name: str = "gemini-1.5-pro"
-    vertex_embedding_model_name: str = "text-embedding-005"
+    vertex_embedding_model_name: str = "text-embedding-004"
     vertex_embedding_max_tokens: int = 8000
+    pandasai_litellm_model: Optional[str] = None
+    pandasai_timeout_seconds: int = 90
     google_application_credentials: Optional[str] = None
 
     # Security

@@ -10,6 +10,9 @@ class FileInfo(BaseModel):
     columns: int
     size_mb: float
     description: Optional[str] = None
+    parent_dataset_id: Optional[str] = None
+    is_temporary: bool = False
+    operation_summary: Optional[str] = None
 
 class FileUploadResponse(BaseModel):
     dataset_id: str

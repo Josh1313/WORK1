@@ -1,6 +1,6 @@
 from pydantic import BaseModel
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 class ChatRequest(BaseModel):
     dataset_id: str
@@ -11,6 +11,9 @@ class ChatResponse(BaseModel):
     response: str
     dataset_id: str
     timestamp: datetime
+    metrics: Optional[Dict[str, Any]] = None
+    derived_dataset: Optional[Dict[str, Any]] = None
+    suggested_actions: Optional[List[str]] = None
 
 class ChatMessage(BaseModel):
     role: str  # "user" or "assistant"

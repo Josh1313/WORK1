@@ -23,22 +23,38 @@ async def chat_query(request: ChatRequest):
             raise HTTPException(404, "Dataset not found")
         
         # Process query
+        history = await storage.get_chat_history(request.dataset_id)
+        pending_operation = await storage.get_pending_operation(request.dataset_id)
         await storage.save_chat_message(request.dataset_id, "user", request.query)
         chat_service = ChatService()
-        response = await chat_service.process_query(
+        workspace_response = await chat_service.process_query_workspace(
             df=df,
             query=request.query,
-            context=request.context
+            dataset_id=request.dataset_id,
+            storage=storage,
+            context=request.context,
+            pending_operation=pending_operation,
+            conversation_history=history
         )
+        response = workspace_response["response"]
         
         await storage.save_chat_message(request.dataset_id, "assistant", response)
+        await storage.set_pending_operation(
+            request.dataset_id,
+            workspace_response.get("pending_operation")
+        )
 
         return ChatResponse(
             response=response,
             dataset_id=request.dataset_id,
-            timestamp=datetime.now()
+            timestamp=datetime.now(),
+            metrics=workspace_response.get("metrics"),
+            derived_dataset=workspace_response.get("derived_dataset"),
+            suggested_actions=workspace_response.get("suggested_actions")
         )
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Chat query error: {str(e)}")
         raise HTTPException(500, f"Error processing query: {str(e)}")

@@ -404,6 +404,10 @@ def show_manage_section():
                     )
                     if file.get('description'):
                         st.caption(f"📝 {file['description']}")
+                    if file.get('is_temporary'):
+                        st.caption("⏳ Temporary derived dataset")
+                    if file.get('operation_summary'):
+                        st.caption(f"🧮 {file['operation_summary']}")
                 
                 with col2:
                     if st.button("👁️", key=f"view_{idx}", help="Preview"):
@@ -557,7 +561,7 @@ def show_clustering_section():
                 status_text = st.empty()
                 
                 # --- START OF REVISED POLLING LOGIC ---
-                max_retries = 20  # 20 retries * 2s sleep = 40s timeout for task registration
+                max_retries = 8  # 8 retries * 5s sleep = 40s timeout for task registration
                 retries = 0
                 
                 # Poll for status, handling initial 404 until task is registered
@@ -573,7 +577,7 @@ def show_clustering_section():
                                 st.error("❌ Task not found after multiple attempts. The backend might be overloaded. Please try again later.")
                                 break  # Exit the loop
                             status_text.text(f"⏳ Waiting for task to register... (Attempt {retries}/{max_retries})")
-                            time.sleep(2)  # Wait before retrying
+                            time.sleep(5)  # Wait before retrying
                             continue  # Skip the rest of the loop and retry
                         else:
                             # Handle other, unexpected API errors
@@ -605,7 +609,7 @@ def show_clustering_section():
                         st.error(f"❌ {status['message']}")
                         break
                     
-                    time.sleep(2)  # Poll every 2 seconds
+                    time.sleep(5)  # Poll every 5 seconds
                     
             except Exception as e:
                 st.error(f"❌ Error: {str(e)}")

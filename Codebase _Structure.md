@@ -1,78 +1,127 @@
-
-
----
-
-
-### Analysis Summary
-
 # Codebase Structure Report
 
-This report outlines the directory structure of the backend, frontend, and the `docker-compose.yml` file, providing a high-level overview of the project's organization.
+This report gives a current high-level view of the FastAPI backend, Streamlit frontend, storage layer, and Docker Compose orchestration.
 
 ## Backend
 
-The backend service is primarily located in the `backend/` directory. It contains the core application logic, data storage, and API endpoints.
+The backend service lives in `backend/`. It owns APIs, dataframe analysis, clustering, and storage.
 
-### Key Components:
+### Main Files
 
-*   **`backend/app/`**: This directory houses the main Python application.
-    *   **`api/`**: Defines the API routes and their handlers.
-        *   `routes/`: Contains individual route definitions for different functionalities like chat, file management, and health checks.
-            *   [chat.py](file:backend/app/api/routes/chat.py)
-            *   [files.py](file:backend/app/api/routes/files.py)
-            *   [health.py](file:backend/app/api/routes/health.py)
-    *   **`schema/`**: Defines data models and schemas used for request validation and response serialization.
-        *   [chat.py](file:backend/app/schema/chat.py)
-        *   [file.py](file:backend/app/schema/file.py)
-    *   **`services/`**: Contains business logic and service-layer implementations.
-        *   [chat.py](file:backend/app/services/chat.py)
-        *   [clustering.py](file:backend/app/services/clustering.py)
-        *   [storage.py](file:backend/app/services/storage.py)
-    *   **`utils/`**: Provides utility functions, such as logging.
-        *   [logging.py](file:backend/app/utils/logging.py)
-    *   [config.py](file:backend/app/config.py): Configuration settings for the backend application.
-    *   [main.py](file:backend/app/main.py): The main entry point for the backend application.
-*   **`backend/data/`**: Stores application data, including datasets and a database file.
-    *   `datasets/`: Contains sample data in parquet format.
-    *   [app.db](file:backend/data/app.db): SQLite database file.
-    *   [clustering_intermediate_Sample_data.parquet](file:backend/data/clustering_intermediate_Sample_data.parquet): Intermediate data for clustering.
-*   [backend/dockerfile](file:backend/dockerfile): Dockerfile for building the backend service image.
-*   [backend/requirements1.txt](file:backend/requirements1.txt): Python dependencies for the backend.
+| Path | Purpose |
+| --- | --- |
+| `backend/app/main.py` | FastAPI application startup and route registration. |
+| `backend/app/config.py` | Environment settings, data directories, Vertex AI settings, PandasAI timeout/model settings, CORS, and upload limits. |
+| `backend/app/api/routes/health.py` | Health and root endpoints. |
+| `backend/app/api/routes/files.py` | Upload, list, preview, download, save, delete, and clustering endpoints. |
+| `backend/app/api/routes/chat.py` | Chat query and chat history endpoints. |
+| `backend/app/schema/chat.py` | Chat request/response models, including metrics and optional derived dataset metadata. |
+| `backend/app/schema/file.py` | Dataset, upload, and clustering response models, including temporary dataset flags. |
+| `backend/app/services/chat.py` | Chat coordinator for safe pandas tools, read-only pandasql, PandasAI Agent, and fallback profile responses. |
+| `backend/app/services/pandasai_analyst.py` | Local PandasAI analyst engine, LiteLLM Vertex configuration, SQL helper, numeric normalization, chart artifact capture. |
+| `backend/app/services/dataframe_analysis.py` | Deterministic dataframe tools for previews, grouping, charts, split columns, flags, date differences, and derived datasets. |
+| `backend/app/services/clustering.py` | Vertex embeddings, KMeans clustering, and Gemini cluster summaries. |
+| `backend/app/services/storage.py` | SQLite metadata/chat history plus Parquet dataset persistence. |
+| `backend/app/utils/logging.py` | Logging setup. |
+| `backend/requirements1.txt` | Backend direct Python dependencies. |
+| `backend/dockerfile` | Backend container image build. |
+
+### Backend Responsibilities
+
+- Accept CSV/XLSX uploads.
+- Store datasets as Parquet.
+- Store dataset metadata and chat history in SQLite.
+- Run local dataframe analysis through PandasAI and pandas.
+- Run read-only SQL-style queries with pandasql.
+- Create temporary derived datasets for dataframe-changing chat actions.
+- Generate embeddings and clusters through Vertex AI plus scikit-learn.
+- Return tables, metrics, chart artifacts, and derived dataset metadata to the frontend.
 
 ## Frontend
 
-The frontend service is located in the `frontend/` directory and is responsible for the user interface and interaction.
+The frontend service lives in `frontend/`. It owns the Streamlit user interface.
 
-### Key Components:
+### Main Files
 
-*   **`frontend/app_pages/`**: Contains different pages of the web application.
-    *   [cag.py](file:frontend/app_pages/cag.py)
-    *   [chat.py](file:frontend/app_pages/chat.py)
-    *   [files.py](file:frontend/app_pages/files.py)
-    *   [home.py](file:frontend/app_pages/home.py)
-*   **`frontend/utils/`**: Provides utility functions for the frontend, such as styling.
-    *   [steamlit_style.py](file:frontend/app/utils/steamlit_style.py)
-*   [frontend/api_client.py](file:frontend/api_client.py): Client for interacting with the backend API.
-*   [frontend/config.py](file:frontend/config.py): Configuration settings for the frontend application.
-*   [frontend/dockerfile](file:frontend/dockerfile): Dockerfile for building the frontend service image.
-*   [frontend/main.py](file:frontend/main.py): The main entry point for the frontend application.
-*   [frontend/requirements1.txt](file:frontend/requirements1.txt): Python dependencies for the frontend.
+| Path | Purpose |
+| --- | --- |
+| `frontend/main.py` | Streamlit app entry point and page router. |
+| `frontend/api_client.py` | HTTP client for backend API calls. |
+| `frontend/config.py` | Frontend configuration, including backend URL. |
+| `frontend/app_pages/home.py` | Home page. |
+| `frontend/app_pages/files.py` | Dataset upload, list, preview, download, delete, save, and clustering actions. |
+| `frontend/app_pages/chat.py` | Chat page, history display, table rendering, chart rendering, and derived dataset actions. |
+| `frontend/app_pages/cag.py` | Additional application page. |
+| `frontend/utils/steamlit_style.py` | Streamlit styling helpers. |
+| `frontend/requirements1.txt` | Frontend direct Python dependencies. |
+| `frontend/dockerfile` | Frontend container image build. |
+
+### Frontend Responsibilities
+
+- Let users upload and manage datasets.
+- Let users run clustering.
+- Let users chat with a selected dataset.
+- Render dataframe tables from backend metrics.
+- Render deterministic chart data.
+- Render PandasAI Matplotlib chart artifacts with Streamlit.
+- Show temporary derived dataset actions:
+  - Use in chat
+  - Download CSV
+  - Save dataset
+  - Discard
 
 ## Docker Compose
 
-[docker-compose.yml](file:docker-compose.yml): This file defines and configures the multi-container Docker application, orchestrating the backend and frontend services.
+`docker-compose.yml` orchestrates the multi-container app.
 
-### Implementation Steps
+Services:
 
-1. **Understanding the Overall Project Structure**
-   The project is organized into three main parts: a `backend` service for core application logic, a `frontend` service for the user interface, and a `docker-compose.yml` file to orchestrate these services.
+- `backend`: FastAPI API at `http://127.0.0.1:8000`
+- `frontend`: Streamlit UI at `http://127.0.0.1:8501`
 
-2. **Exploring the Backend Service**
-   The `backend` service handles the core application logic, data storage, and API endpoints. Its main application code resides in the `app/` directory, which includes `api/` for defining routes, `schema/` for data models, `services/` for business logic, and `utils/` for utility functions. It also has a `data/` directory for storing application data like datasets and a database file.
+Recommended startup command:
 
-3. **Exploring the Frontend Service**
-   The `frontend` service is responsible for the user interface and interaction. It contains `app_pages/` for different web application pages and `utils/` for frontend utility functions. It also includes an `api_client.py` for interacting with the backend API.
+```powershell
+docker compose up -d --build
+```
 
-4. **Understanding Docker Compose Orchestration**
-   The `docker-compose.yml` file is crucial for defining and configuring the multi-container Docker application. It orchestrates how the `backend` and `frontend` services run together.
+## Data And Persistence
 
+Runtime data is stored under `backend/data/`.
+
+Important locations:
+
+- `backend/data/app.db`: SQLite database.
+- `backend/data/datasets/`: Parquet dataset files.
+- `backend/data/temp/`: temporary local data directory.
+
+SQLite tables:
+
+- `datasets`
+- `chat_history`
+- `chat_workspace_state`
+
+## Current Analysis Flow
+
+1. User selects a dataset in Streamlit.
+2. Frontend sends chat query to `POST /api/chat/query`.
+3. Backend loads the dataset from storage.
+4. Backend loads recent chat history and pending operation state.
+5. `ChatService` prepares a vector-free dataframe.
+6. If the query is a safe deterministic or dataframe-changing request, `DataFrameAnalysisService` handles it.
+7. If the query is explicit read-only SQL, `PandasAIAnalystService.run_sql()` handles it through pandasql.
+8. Otherwise, `PandasAIAnalystService.analyze()` uses PandasAI Agent with local dataframe execution.
+9. Backend returns text, metrics, optional chart/table artifacts, and optional derived dataset metadata.
+10. Frontend renders the answer and any table/chart/result actions.
+
+## Current Clustering Flow
+
+1. User starts clustering from the files page.
+2. Backend loads the selected dataset.
+3. `ClusteringService` cleans the selected text column.
+4. Text is chunked/batched for Vertex embedding limits.
+5. Vertex embeddings are generated.
+6. KMeans and silhouette scoring choose clusters.
+7. Gemini produces cluster titles and explanations.
+8. Final clustered dataset is saved.
+9. Chat analysis later drops vector columns before sending data to PandasAI.

@@ -1,6 +1,8 @@
 services:
   backend:
-    build: ./backend
+    build:
+      context: ./backend
+      dockerfile: dockerfile
     container_name: backend
     ports:
       - "8000:8000"
@@ -10,17 +12,15 @@ services:
     env_file:
       - ./backend/.env
     environment:
-      - GOOGLE_APPLICATION_CREDENTIALS=${GOOGLE_APPLICATION_CREDENTIALS:-/app/credentials/gcp-service-account.json}
-      - VERTEX_PROJECT_ID=${VERTEX_PROJECT_ID:-}
-      - VERTEX_LOCATION=${VERTEX_LOCATION:-us-central1}
-      - VERTEX_MODEL_NAME=${VERTEX_MODEL_NAME:-gemini-1.5-pro}
-      - VERTEX_EMBEDDING_MODEL_NAME=${VERTEX_EMBEDDING_MODEL_NAME:-text-embedding-005}
+      - GOOGLE_APPLICATION_CREDENTIALS=/app/credentials/gcp-service-account.json
     restart: unless-stopped
     networks:
       - app-network
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      dockerfile: dockerfile
     container_name: frontend
     ports:
       - "8501:8501"
@@ -29,7 +29,7 @@ services:
     env_file:
       - ./frontend/.env
     environment:
-      - BACKEND_URL=https://testkkok.zapto.org
+      - BACKEND_URL=http://backend:8000
       - STREAMLIT_SERVER_ADDRESS=0.0.0.0
     restart: unless-stopped
     networks:

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, UploadFile, File, HTTPException, Form, WebSocket
 from typing import List, Optional
 import pandas as pd
+import numpy as np
 import io
 import chardet
 from datetime import datetime
@@ -16,6 +17,36 @@ storage = StorageService()
 
 # CREATE A SINGLE INSTANCE HERE:
 clustering_service = ClusteringService()
+
+def _is_vector_column(series: pd.Series) -> bool:
+    """Detect embedding/vector columns that should not be sent to the UI preview."""
+    if str(series.name).lower() in {"embedding", "embeddings", "vector", "vectors"}:
+        return True
+
+    sample = series.dropna().head(5)
+    return any(isinstance(value, (list, tuple, np.ndarray)) for value in sample)
+
+def _json_safe_value(value):
+    """Convert pandas/numpy values into JSON-safe Python values."""
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(item) for item in value]
+    if isinstance(value, np.generic):
+        return value.item()
+    if value is None or pd.isna(value):
+        return None
+    return value
+
+def _json_safe_preview(df: pd.DataFrame, rows: int) -> pd.DataFrame:
+    """Prepare a UI preview without heavy/non-serializable vector columns."""
+    preview_df = df.copy()
+    vector_columns = [column for column in preview_df.columns if _is_vector_column(preview_df[column])]
+    if vector_columns:
+        preview_df = preview_df.drop(columns=vector_columns)
+
+    preview_df = preview_df.head(rows).replace({np.nan: None})
+    return preview_df.map(_json_safe_value)
 
 # Existing endpoints remain the same...
 
@@ -68,11 +99,13 @@ async def preview_file(dataset_id: str, rows: int = 5):
     df = await storage.load_dataset(dataset_id)
     if df is None:
         raise HTTPException(404, "Dataset not found")
+
+    preview_df = _json_safe_preview(df, rows)
     
     return {
-        "data": df.head(rows).to_dict(orient="records"),
-        "columns": list(df.columns),
-        "dtypes": df.dtypes.astype(str).to_dict()
+        "data": preview_df.to_dict(orient="records"),
+        "columns": list(preview_df.columns),
+        "dtypes": preview_df.dtypes.astype(str).to_dict()
     }
 
 @router.delete("/{dataset_id}")
@@ -84,12 +117,25 @@ async def delete_file(dataset_id: str):
     
     return {"message": "Dataset deleted successfully"}
 
+@router.post("/{dataset_id}/save")
+async def save_temporary_dataset(dataset_id: str):
+    """Promote a temporary derived dataset to a permanent dataset."""
+    success = await storage.mark_dataset_permanent(dataset_id)
+    if not success:
+        raise HTTPException(404, "Dataset not found")
+
+    return {"message": "Dataset saved permanently", "dataset_id": dataset_id}
+
 @router.get("/{dataset_id}/download")
 async def download_file(dataset_id: str):
     """Download a dataset as CSV"""
     df = await storage.load_dataset(dataset_id)
     if df is None:
         raise HTTPException(404, "Dataset not found")
+
+    vector_columns = [column for column in df.columns if _is_vector_column(df[column])]
+    if vector_columns:
+        df = df.drop(columns=vector_columns)
     
     # Convert to CSV
     csv_data = df.to_csv(index=False)

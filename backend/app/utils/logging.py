@@ -27,6 +27,7 @@ def setup_logging():
     # Setup root logger
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.INFO)
+    root_logger.handlers.clear()
     root_logger.addHandler(console_handler)
     root_logger.addHandler(file_handler)
     
